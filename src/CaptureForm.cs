@@ -179,14 +179,19 @@ namespace QuickScreenshot
             if (Cursor != c) Cursor = c;
         }
 
-        /// <summary>只重绘画笔刚经过的一小段，避免鼠标每次移动都重绘整屏（性能关键）</summary>
-        private void InvalidateStroke(Point from, Point to)
+        /// <summary>新点会改变上一段曲线，重绘相关控制点及曲线可能经过的区域。</summary>
+        private void InvalidateStroke(Point beforePrevious, Point previous, Point from, Point to)
         {
-            int pad = (int)Math.Ceiling(PEN_WIDTH) + 4;
-            int x = Math.Min(from.X, to.X) - pad;
-            int y = Math.Min(from.Y, to.Y) - pad;
-            int w = Math.Abs(to.X - from.X) + pad * 2;
-            int h = Math.Abs(to.Y - from.Y) + pad * 2;
+            int left = Math.Min(beforePrevious.X, Math.Min(previous.X, Math.Min(from.X, to.X)));
+            int top = Math.Min(beforePrevious.Y, Math.Min(previous.Y, Math.Min(from.Y, to.Y)));
+            int right = Math.Max(beforePrevious.X, Math.Max(previous.X, Math.Max(from.X, to.X)));
+            int bottom = Math.Max(beforePrevious.Y, Math.Max(previous.Y, Math.Max(from.Y, to.Y)));
+            // 曲线可能稍微超出控制点范围；预留空间以清掉上一帧的边缘。
+            int pad = (int)Math.Ceiling(PEN_WIDTH) + 4 + Math.Max(right - left, bottom - top) / 2;
+            int x = left - pad;
+            int y = top - pad;
+            int w = right - left + pad * 2;
+            int h = bottom - top + pad * 2;
             Invalidate(Rectangle.Intersect(ClientRectangle, new Rectangle(x, y, w, h)));
         }
 
@@ -263,8 +268,10 @@ namespace QuickScreenshot
                     Point last = _currentStroke[_currentStroke.Count - 1];
                     if (Math.Abs(pt.X - last.X) + Math.Abs(pt.Y - last.Y) > 3)
                     {
+                        Point previous = _currentStroke.Count > 1 ? _currentStroke[_currentStroke.Count - 2] : last;
+                        Point beforePrevious = _currentStroke.Count > 2 ? _currentStroke[_currentStroke.Count - 3] : previous;
                         _currentStroke.Add(pt);
-                        InvalidateStroke(last, pt);   // 只重绘刚画的一小段，不重绘整屏
+                        InvalidateStroke(beforePrevious, previous, last, pt);
                     }
                     return;
                 }
@@ -380,13 +387,13 @@ namespace QuickScreenshot
             {
                 Region oldClip = g.Clip;
                 g.SetClip(_sel, CombineMode.Intersect);
-                DrawStrokes(g, Point.Empty);
+                DrawStrokes(g, Point.Empty, true);
                 g.Clip = oldClip;
                 oldClip.Dispose();
             }
             else
             {
-                DrawStrokes(g, Point.Empty);
+                DrawStrokes(g, Point.Empty, true);
             }
             if (_sel.Width > 0 && _sel.Height > 0)
             {
@@ -419,36 +426,30 @@ namespace QuickScreenshot
 
         // ---------- 结果处理 ----------
 
-        /// <summary>把所有画笔笔画画到目标画布（offset 用于平移坐标），当前笔画实时绘制保证跟手</summary>
-        private void DrawStrokes(Graphics g, Point offset)
+        /// <summary>预览和导出使用同一套平滑曲线，已完成的笔画直接复用点数组。</summary>
+        private void DrawStrokes(Graphics g, Point offset, bool includeCurrent)
         {
-            if (_strokes.Count == 0 && (_currentStroke == null || _currentStroke.Count < 2)) return;
-            Pen pen = _penStroke;
-            if (offset.IsEmpty)
+            if (_strokes.Count == 0 && (!includeCurrent || _currentStroke == null || _currentStroke.Count < 2)) return;
+            GraphicsState state = g.Save();
+            try
             {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (!offset.IsEmpty) g.TranslateTransform(offset.X, offset.Y);
                 for (int i = 0; i < _strokes.Count; i++)
-                {
-                    Point[] s = _strokes[i];
-                    if (s.Length < 2) continue;
-                    g.DrawLines(pen, s);      // 已完成笔画复用现成数组，零分配
-                }
+                    DrawStroke(g, _strokes[i]);
+                if (includeCurrent && _currentStroke != null && _currentStroke.Count > 1)
+                    DrawStroke(g, _currentStroke.ToArray());
             }
-            else
+            finally
             {
-                for (int i = 0; i < _strokes.Count; i++)
-                {
-                    Point[] s = _strokes[i];
-                    if (s.Length < 2) continue;
-                    Point[] pts = new Point[s.Length];
-                    for (int k = 0; k < s.Length; k++) pts[k] = new Point(s[k].X + offset.X, s[k].Y + offset.Y);
-                    g.DrawLines(pen, pts);
-                }
+                g.Restore(state);
             }
-            // 正在画的笔画也要实时画出来，否则不跟手
-            if (_currentStroke != null && _currentStroke.Count > 1)
-            {
-                g.DrawLines(pen, _currentStroke.ToArray());
-            }
+        }
+
+        private void DrawStroke(Graphics g, Point[] points)
+        {
+            if (points.Length == 2) g.DrawLines(_penStroke, points);
+            else if (points.Length > 2) g.DrawCurve(_penStroke, points, 0.3f);
         }
 
         public Bitmap Crop()
@@ -458,18 +459,7 @@ namespace QuickScreenshot
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.DrawImage(_screen, new Rectangle(0, 0, _sel.Width, _sel.Height), _sel, GraphicsUnit.Pixel);
-                // 把画笔标注也画进结果
-                if (_strokes.Count > 0)
-                {
-                    for (int i = 0; i < _strokes.Count; i++)
-                    {
-                        Point[] s = _strokes[i];
-                        if (s.Length < 2) continue;
-                        Point[] pts = new Point[s.Length];
-                        for (int k = 0; k < s.Length; k++) pts[k] = new Point(s[k].X - _sel.X, s[k].Y - _sel.Y);
-                        g.DrawLines(_penStroke, pts);
-                    }
-                }
+                DrawStrokes(g, new Point(-_sel.X, -_sel.Y), false);
             }
             return bmp;
         }
